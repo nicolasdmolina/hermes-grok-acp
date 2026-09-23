@@ -1,0 +1,15 @@
+[project]
+name = "hermes-grok-acp"
+version = "0.1.0"
+description = "Hermes Agent model-provider plugin: xAI Grok subscription through the grok CLI (ACP stdio)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider --import-mode=importlib"
+markers = [
+  "integration: spawns the real grok CLI",
+]

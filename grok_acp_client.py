@@ -1,0 +1,312 @@
+"""Grok ACP client — thin adaptation of Hermes' in-tree Copilot ACP shim.
+
+``grok agent stdio`` speaks ACP JSON-RPC. Verified against grok 1.0.41, the
+session shape matches what :class:`agent.copilot_acp_client.CopilotACPClient`
+already drives: ``initialize`` (protocolVersion 1), ``session/new`` with a
+``configOptions`` model select plus a legacy ``models.availableModels`` list,
+``session/set_config_option`` with a string ``value``, ``session/prompt``, and
+``session/update`` text/thought chunks. File reads and writes arrive as
+``fs/read_text_file`` / ``fs/write_text_file`` and stay on the inherited
+``agent.file_safety`` bridge.
+
+This subclass replaces the Copilot command, argv, provider-name model
+sentinel, and error text, and it strips Hermes provider credentials from the
+child environment. Grok's shell runs inside that process, so those secrets
+must not be inherited. Session lifecycle, streaming, permission cancellation,
+and the file bridge stay inherited so upstream fixes apply here.
+
+Grok-specific facts that are not Copilot's:
+
+- Spawn argv is ``agent --no-leader stdio``. ``--model``, ``--always-approve``,
+  and ``--permission-mode`` are not ``stdio`` subcommand flags. ``--model``
+  works at spawn time, but ``session/set_config_option`` with a string value
+  also works, so the inherited post-session switch is used and a model change
+  does not respawn the process. The object form ``{"value": {"value": id}}``
+  shown in Grok's user guide is rejected by grok 1.0.41.
+- ``--always-approve`` is not passed. On grok 1.0.41, stdio did not send
+  ``session/request_permission`` with or without that flag, and declining the
+  fs bridge did not stall the process. The flag is not what keeps the pipe
+  from hanging.
+- ``--no-leader`` keeps each Hermes request on its own agent. Leader mode
+  would share one backend with other local Grok clients.
+- An unauthenticated CLI still answers ``initialize``. ``session/new`` returns
+  JSON-RPC ``-32000`` ``Authentication required`` and the process stays up.
+- Grok's own shell tool runs inside the CLI process. It does not ask over ACP,
+  and ``--deny`` / ``--disallowed-tools`` placed before ``agent`` did not stop
+  it. Hermes tool calls still travel as ``<tool_call>`` text, which is the
+  inherited bridge. Native Grok tools are not a second Hermes tool channel.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import threading
+from typing import Any
+
+from agent.copilot_acp_client import CopilotACPClient
+
+GROK_MARKER_BASE_URL = "acp://grok"
+_PROVIDER_MODEL_NAMES = frozenset({"grok-acp", "xai-grok-acp", "grok-acp-agent"})
+_COPILOT_MODEL_LABEL = "copilot-acp"
+_GROK_MODEL_LABEL = "grok-acp"
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_FALLBACK_SECRET_KEY = re.compile(r"(?i)(api[_-]?key|token|secret|password|credential)")
+_DEFAULT_ARGS = ["agent", "--no-leader", "stdio"]
+# Held only while installing the one-time Popen wrapper, not across fork/exec.
+_SPAWN_LOCK = threading.Lock()
+_SCRUB_CHILD_ENV = threading.local()
+
+
+def _redact_process_text(text: str) -> str:
+    """Drop credential-shaped substrings before an error string can be logged.
+
+    Uses Hermes' own egress redactor (prefix patterns plus bearer/JWT), not a
+    private subset of those shapes.
+    """
+    from agent.redact import redact_for_egress
+
+    return redact_for_egress(_ANSI.sub("", text or ""))
+
+
+def _fallback_strip_credentials(env: dict[str, str]) -> dict[str, str]:
+    """Used only when the real scrubber cannot be imported.
+
+    Name-substring matching misses exact Tier-1 keys such as ``GATEWAY_RELAY_ID``.
+    Those come from ``_ALWAYS_STRIP_KEYS``; provider keys come from the blocklist.
+    """
+    always: frozenset[str] = frozenset()
+    blocked = None
+    try:
+        from tools.environments.local_env_policy import (
+            _ALWAYS_STRIP_KEYS,
+            _is_provider_env_blocklisted,
+        )
+
+        always = _ALWAYS_STRIP_KEYS
+        blocked = _is_provider_env_blocklisted
+    except Exception:
+        blocked = None
+    for key in list(env):
+        folded = key.upper()
+        if (
+            key in always
+            or folded in always
+            or (blocked is not None and blocked(key))
+            or _FALLBACK_SECRET_KEY.search(key)
+        ):
+            del env[key]
+    return env
+
+
+def _strip_provider_credentials(env: dict[str, str]) -> dict[str, str]:
+    """Remove Hermes provider/tool secrets from the grok child environment.
+
+    The inherited spawn keeps those variables because Copilot's client asks for
+    them. Grok authenticates from its own login file, and its shell can print
+    the environment, so the child gets the scrubbed copy instead.
+    """
+    cleaned = dict(env)
+    try:
+        from tools.environments.local import _scrub_credentials
+
+        return _scrub_credentials(cleaned, inherit_credentials=False)
+    except Exception:
+        return _fallback_strip_credentials(cleaned)
+
+
+def _nonblank_args(value: list[str] | tuple | None) -> list[str] | None:
+    """Drop blank argv elements. An all-blank list is treated as "not provided"."""
+    if value is None:
+        return None
+    cleaned = [part for part in value if str(part).strip()]
+    return cleaned or None
+
+
+def _ensure_scrubbing_popen(mod) -> None:
+    """Install one stable Popen wrapper. Do not stack a new closure per spawn."""
+    with _SPAWN_LOCK:
+        current = mod.subprocess.Popen
+        if getattr(current, "_grok_acp_scrubs_child_env", False):
+            return
+
+        def _popen(cmd, **kwargs):
+            # Fail closed: a spawn with no env= inherits os.environ, which is
+            # exactly the credential set this wrapper exists to remove.
+            if getattr(_SCRUB_CHILD_ENV, "active", False):
+                env = kwargs.get("env")
+                if not isinstance(env, dict):
+                    env = dict(os.environ)
+                kwargs["env"] = _strip_provider_credentials(env)
+            return current(cmd, **kwargs)
+
+        _popen._grok_acp_scrubs_child_env = True
+        _popen._grok_acp_original = current
+        mod.subprocess.Popen = _popen
+
+
+def _relabel_completion(result: Any, label: str) -> Any:
+    """Replace the inherited ``copilot-acp`` model label. Leave a real model id alone."""
+    def _apply(obj: Any) -> None:
+        if getattr(obj, "model", None) in (None, "", _COPILOT_MODEL_LABEL):
+            obj.model = label
+
+    if isinstance(result, list):
+        for chunk in result:
+            _apply(chunk)
+        return result
+    _apply(result)
+    return result
+
+
+def resolve_grok_command() -> str:
+    """Binary override order: HERMES_GROK_ACP_COMMAND, then GROK_CLI_PATH, then ``grok``."""
+    return (
+        os.getenv("HERMES_GROK_ACP_COMMAND", "").strip()
+        or os.getenv("GROK_CLI_PATH", "").strip()
+        or "grok"
+    )
+
+
+def resolve_grok_args() -> list[str]:
+    """Argv override (shlex-split), else ``agent --no-leader stdio``.
+
+    The env value replaces the full argv. It is split, not passed to a shell.
+    The shell assignment ``HERMES_GROK_ACP_ARGS="''"`` stores two quote
+    characters. ``shlex`` turns that into ``['']``, which is not an argv
+    element; it falls back to the default. A truly empty value does too.
+    """
+    raw = os.getenv("HERMES_GROK_ACP_ARGS", "").strip()
+    if not raw:
+        return list(_DEFAULT_ARGS)
+    return _nonblank_args(shlex.split(raw)) or list(_DEFAULT_ARGS)
+
+
+def _normalize_model(model: str | None) -> str | None:
+    """Provider ids are not Grok model ids. ``None`` keeps the session default."""
+    text = str(model or "").strip()
+    if not text or text.lower() in _PROVIDER_MODEL_NAMES:
+        return None
+    return text
+
+
+class GrokACPClient(CopilotACPClient):
+    """OpenAI-client-compatible facade driving ``grok agent --no-leader stdio``."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        acp_command: str | None = None,
+        acp_args: list[str] | None = None,
+        command: str | None = None,
+        args: list[str] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        resolved_args = _nonblank_args(acp_args)
+        if resolved_args is None:
+            resolved_args = _nonblank_args(args)
+        if resolved_args is None:
+            resolved_args = resolve_grok_args()
+        super().__init__(
+            api_key=api_key or "grok-acp",
+            base_url=base_url or GROK_MARKER_BASE_URL,
+            acp_command=acp_command or command or resolve_grok_command(),
+            acp_args=resolved_args,
+            **kwargs,
+        )
+
+    def _translate_error(self, exc: BaseException) -> BaseException:
+        """Rewrite Copilot-specific error text, including OSError from spawn.
+
+        ``TimeoutError`` is an ``OSError`` subclass, so it is handled with the
+        RuntimeError path. ``PermissionError`` (binary exists, mode forbids
+        exec) is not converted by the base ``FileNotFoundError`` handler.
+        """
+        original = str(exc)
+        text = _redact_process_text(original)
+        command = getattr(self, "_acp_command", "") or "grok"
+        if isinstance(exc, FileNotFoundError):
+            return RuntimeError(
+                f"Could not start Grok ACP command '{command}'. Install the grok CLI "
+                "or set HERMES_GROK_ACP_COMMAND / GROK_CLI_PATH. "
+                f"Detail: {text}"
+            )
+        if isinstance(exc, PermissionError):
+            return RuntimeError(
+                f"Could not start Grok ACP command '{command}': permission denied. "
+                "The binary exists but is not executable. "
+                "Install the grok CLI or set HERMES_GROK_ACP_COMMAND / GROK_CLI_PATH. "
+                f"Detail: {text}"
+            )
+        if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+            # BrokenPipeError and similar can happen after a successful start.
+            return RuntimeError(f"Grok ACP error: {text}")
+        if not isinstance(exc, (RuntimeError, TimeoutError)):
+            return exc
+        if "Authentication required" in text:
+            return RuntimeError(
+                "Grok ACP authentication required. The grok CLI has no usable login "
+                "(session/new returned \"Authentication required\"). Run `grok login` "
+                "and retry. This provider does not take an API key; the CLI keeps the "
+                "session in GROK_HOME (default ~/.grok)."
+            )
+        if "Could not start Copilot ACP command" in text:
+            return RuntimeError(
+                f"Could not start Grok ACP command '{command}'. Install the grok CLI "
+                "or set HERMES_GROK_ACP_COMMAND / GROK_CLI_PATH."
+            )
+        if "ACP transport not supported" in text:
+            return RuntimeError(
+                f"ACP transport probe failed for '{command}'. grok does not use a --acp flag. "
+                "The default argv is `agent --no-leader stdio`. HERMES_GROK_ACP_ARGS replaces "
+                "that argv and must not include --acp."
+            )
+        if "Copilot ACP" in text:
+            text = text.replace("Copilot ACP", "Grok ACP")
+        if text == original:
+            return exc
+        return type(exc)(text)
+
+    def _reraise(self, exc: BaseException) -> None:
+        translated = self._translate_error(exc)
+        if translated is exc:
+            raise exc
+        raise translated from exc
+
+    def _spawn(self):
+        import agent.copilot_acp_client as copilot_mod
+
+        # Install once, under a lock that is not held across the subprocess
+        # start. A per-call swap captured outside the lock let a second spawn
+        # freeze a stale wrapper in place of subprocess.Popen.
+        _ensure_scrubbing_popen(copilot_mod)
+        _SCRUB_CHILD_ENV.active = True
+        try:
+            try:
+                return super()._spawn()
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                self._reraise(exc)
+        finally:
+            _SCRUB_CHILD_ENV.active = False
+
+    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+        try:
+            return super()._run_prompt(
+                prompt_text, timeout_seconds=timeout_seconds, model=_normalize_model(model),
+            )
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            self._reraise(exc)
+
+    def _create_chat_completion(self, *, model=None, messages=None, **kwargs):
+        requested = _normalize_model(model)
+        result = super()._create_chat_completion(model=requested, messages=messages, **kwargs)
+        return _relabel_completion(result, requested or _GROK_MODEL_LABEL)
+
+    def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
+        try:
+            return super().list_models(timeout_seconds=timeout_seconds)
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            self._reraise(exc)

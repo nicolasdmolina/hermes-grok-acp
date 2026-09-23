@@ -1,0 +1,92 @@
+"""Grok ACP provider profile for Hermes Agent.
+
+grok does not speak OpenAI-over-HTTP. The profile spawns ``grok agent stdio``
+and adapts it with :class:`grok_acp_client.GrokACPClient`, a subclass of
+Hermes' in-tree Copilot ACP client. No hermes-agent core edit.
+"""
+
+from typing import Any
+
+from providers import register_provider
+from providers.base import ProviderProfile
+
+
+def resolve_grok_command() -> str:
+    """Binary override order. Imported lazily so discovery does not pull the ACP client in early."""
+    from .grok_acp_client import resolve_grok_command as _impl
+
+    return _impl()
+
+
+def resolve_grok_args() -> list[str]:
+    """Argv override (shlex-split). See :func:`resolve_grok_command`."""
+    from .grok_acp_client import resolve_grok_args as _impl
+
+    return _impl()
+
+
+class GrokACPProfile(ProviderProfile):
+    """xAI Grok subscription via the logged-in ``grok`` CLI. No REST models endpoint."""
+
+    def create_client(self, **client_kwargs: Any) -> Any:
+        """Build the ACP stdio shim rather than an HTTP client.
+
+        Launch command/args are forwarded only when the caller supplied them.
+        The chat path (``create_openai_client`` → ``create_client(**client_kwargs)``)
+        passes api key and base URL, not a binary. Filling those in here with
+        ``process_command`` / ``process_args`` would skip
+        ``HERMES_GROK_ACP_COMMAND``, ``GROK_CLI_PATH``, and ``HERMES_GROK_ACP_ARGS``.
+        """
+        from .grok_acp_client import GrokACPClient
+
+        forwarded = {key: value for key, value in client_kwargs.items() if key not in ("command", "args")}
+        command = client_kwargs.get("command")
+        if isinstance(command, str) and command.strip():
+            forwarded["command"] = command.strip()
+        args = client_kwargs.get("args")
+        if args:
+            forwarded["args"] = list(args)
+        return GrokACPClient(**forwarded)
+
+    def fetch_models(
+        self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 15.0
+    ) -> list[str] | None:
+        """Model ids from a short-lived ``session/new``. None when the CLI is missing or logged out.
+
+        ``api_key`` and ``base_url`` are ignored. The subprocess owns auth.
+        """
+        from hermes_cli.auth import resolve_external_process_provider_credentials
+
+        try:
+            creds = resolve_external_process_provider_credentials(self.name)
+            if not str(creds.get("base_url") or "").startswith("acp://"):
+                return None
+            client = self.create_client(
+                api_key=creds.get("api_key"),
+                base_url=creds.get("base_url"),
+                command=creds.get("command"),
+                args=creds.get("args"),
+            )
+            return client.list_models(timeout_seconds=timeout) or None
+        except Exception:
+            return None
+
+
+grok_acp = GrokACPProfile(
+    name="grok-acp",
+    aliases=("xai-grok-acp", "grok-acp-agent"),
+    display_name="Grok (subscription)",
+    description="xAI Grok via the logged-in grok CLI (ACP subprocess, no API key)",
+    api_mode="chat_completions",
+    env_vars=(),
+    base_url="acp://grok",
+    auth_type="external_process",
+    supports_health_check=False,
+    process_command="grok",
+    process_args=("agent", "--no-leader", "stdio"),
+    process_command_env_vars=("HERMES_GROK_ACP_COMMAND", "GROK_CLI_PATH"),
+    process_args_env_var="HERMES_GROK_ACP_ARGS",
+    fallback_models=("grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"),
+)
+
+register_provider(grok_acp)

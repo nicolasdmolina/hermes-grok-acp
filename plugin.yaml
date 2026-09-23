@@ -1,0 +1,14 @@
+name: grok-acp-provider
+kind: model-provider
+version: 0.1.0
+description: xAI Grok via ACP subprocess (subscription login, not an API key)
+author: Nicky Molina
+license: MIT
+optional_env:
+  - HERMES_GROK_ACP_COMMAND
+  - GROK_CLI_PATH
+  - HERMES_GROK_ACP_ARGS
+external_dependencies:
+  - name: grok
+    check: "grok --version"
+    install: "https://x.ai/grok"
