@@ -1,6 +1,6 @@
 [project]
 name = "hermes-grok-acp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Hermes Agent model-provider plugin: xAI Grok subscription through the grok CLI (ACP stdio)"
 readme = "README.md"
 license = { text = "MIT" }

@@ -55,7 +55,22 @@ Provider name: `grok-acp`. Aliases: `xai-grok-acp`, `grok-acp-agent`.
 
 `--model` and `--always-approve` belong on `grok agent`, before `stdio`. This plugin does not pass either. The model is selected after `session/new` with `session/set_config_option` (`value` is a string). `--no-leader` keeps the request off a shared Grok leader. `--always-approve` did not change stdio permission behavior on grok 1.0.41; see the findings note.
 
-`HERMES_GROK_ACP_ARGS` replaces the whole argv. Do not include `--acp` (that flag is Copilot's, and grok rejects it).
+`HERMES_GROK_ACP_ARGS` replaces the whole argv. Do not include `--acp` (that flag is Copilot's, and grok rejects it). A broken quote raises a Grok error naming `HERMES_GROK_ACP_ARGS` instead of an uncaught parse error. Do not rebuild this argv just to set reasoning effort.
+
+## Reasoning effort
+
+On grok 1.0.41, reasoning effort is a session config option (`reasoning_effort`: `xhigh`, `high`, `medium`, `low`), same channel as the model. After `session/new`, the client sends `session/set_config_option` with a string `value`. Spawn-time `--reasoning-effort` only sets the session's starting value; a Hermes request overrides it without respawning.
+
+Hermes already decides the effort: `agent.reasoning_effort` globally, and `agent.reasoning_overrides` per model. This provider maps that onto the session. For example, to run the grok-acp fallback at high while other providers stay on the global level:
+
+```yaml
+agent:
+  reasoning_effort: medium
+  reasoning_overrides:
+    grok-4.7: high
+```
+
+Grok has no `none` level. An explicit disable leaves the session default alone. `ultra` and `max` clamp down to `xhigh`.
 
 ## How tool calls work
 

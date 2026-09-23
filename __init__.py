@@ -48,6 +48,33 @@ class GrokACPProfile(ProviderProfile):
             forwarded["args"] = list(args)
         return GrokACPClient(**forwarded)
 
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...]:
+        """Grok 1.0.41 advertises xhigh/high/medium/low. It has no ``none`` level."""
+        from .grok_acp_client import GROK_REASONING_EFFORTS
+
+        return GROK_REASONING_EFFORTS
+
+    def build_api_kwargs_extras(
+        self, *, reasoning_config: dict | None = None, **context: Any,
+    ) -> tuple[dict, dict]:
+        """Put Hermes' resolved effort on the completion call.
+
+        The client applies it with ``session/set_config_option`` after
+        ``session/new``. Unset or disabled reasoning is omitted so the grok
+        session keeps its own default.
+        """
+        from agent.reasoning_effort import clamp_effort, requested_effort
+
+        from .grok_acp_client import GROK_REASONING_EFFORTS
+
+        effort = requested_effort(reasoning_config)
+        if not effort:
+            return {}, {}
+        mapped = str(clamp_effort(effort, GROK_REASONING_EFFORTS) or "").strip().lower()
+        if mapped not in GROK_REASONING_EFFORTS:
+            return {}, {}
+        return {}, {"reasoning_effort": mapped}
+
     def fetch_models(
         self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 15.0
     ) -> list[str] | None:

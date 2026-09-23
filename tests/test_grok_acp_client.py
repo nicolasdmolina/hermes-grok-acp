@@ -76,6 +76,14 @@ def test_default_argv_is_agent_stdio_without_always_approve(monkeypatch, tmp_pat
     assert captured["kwargs"]["env"]["HOME"]
 
 
+def test_malformed_args_quoting_is_a_grok_runtime_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_GROK_ACP_ARGS", "agent --no-leader 'stdio")
+    with pytest.raises(RuntimeError, match="HERMES_GROK_ACP_ARGS") as raised:
+        GrokACPClient(acp_cwd=str(tmp_path))
+    assert not isinstance(raised.value, ValueError)
+    assert "Copilot" not in str(raised.value)
+
+
 def test_empty_quoted_args_fall_back_to_the_default(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_GROK_ACP_ARGS", "''")
     assert resolve_grok_args() == ["agent", "--no-leader", "stdio"]
@@ -510,6 +518,31 @@ def test_concurrent_spawns_do_not_stack_popen_wrappers(monkeypatch, tmp_path):
     assert current is _popen
 
 
+def test_fallback_strip_keeps_tier1_names_when_policy_import_also_fails(monkeypatch):
+    import builtins
+
+    from grok_acp_client import _strip_provider_credentials
+
+    real_import = builtins.__import__
+
+    def _block_both(name, globals=None, locals=None, fromlist=(), level=0):
+        if name in {"tools.environments.local", "tools.environments.local_env_policy"}:
+            raise ImportError("both scrubbers unavailable")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _block_both)
+    cleaned = _strip_provider_credentials({
+        "HOME": "/Users/example",
+        "GATEWAY_RELAY_ID": "relay-id-should-not-pass",
+        "OPENAI_API_KEY": "sk-fallback-should-not-pass",
+        "KEEP_VISIBLE": "ok",
+    })
+    assert cleaned["HOME"] == "/Users/example"
+    assert cleaned["KEEP_VISIBLE"] == "ok"
+    assert "GATEWAY_RELAY_ID" not in cleaned
+    assert "OPENAI_API_KEY" not in cleaned
+
+
 def test_fallback_strip_removes_tier1_names_when_scrubber_import_fails(monkeypatch):
     import builtins
 
@@ -533,6 +566,38 @@ def test_fallback_strip_removes_tier1_names_when_scrubber_import_fails(monkeypat
     assert cleaned["KEEP_VISIBLE"] == "ok"
     assert "GATEWAY_RELAY_ID" not in cleaned
     assert "OPENAI_API_KEY" not in cleaned
+
+
+def test_generic_oserror_is_not_reported_as_a_startup_failure(monkeypatch, tmp_path):
+    secret = "sk_live_" + ("c" * 24)
+
+    def _popen(cmd, **kwargs):
+        raise OSError(f"mid-stream pipe {secret}")
+
+    monkeypatch.setattr("agent.copilot_acp_client.subprocess.Popen", _popen)
+    with pytest.raises(RuntimeError, match="Grok ACP error:") as raised:
+        GrokACPClient(acp_cwd=str(tmp_path)).list_models(timeout_seconds=5)
+    text = str(raised.value)
+    assert "Could not start" not in text
+    assert "permission denied" not in text
+    assert secret not in text
+
+
+def test_spawn_translation_is_not_applied_twice(monkeypatch, tmp_path):
+    def _popen(cmd, **kwargs):
+        raise FileNotFoundError("missing")
+
+    monkeypatch.setattr("agent.copilot_acp_client.subprocess.Popen", _popen)
+    client = GrokACPClient(acp_cwd=str(tmp_path))
+    with pytest.raises(RuntimeError, match="Could not start Grok ACP command") as raised:
+        client.list_models(timeout_seconds=5)
+    text = str(raised.value)
+    assert text.count("Could not start Grok ACP command") == 1
+    assert "Copilot" not in text
+    assert getattr(raised.value, "_grok_acp_translated", False) is True
+    with pytest.raises(RuntimeError) as again:
+        client._reraise(raised.value)
+    assert again.value is raised.value
 
 
 def test_permission_error_is_translated_on_list_models(monkeypatch, tmp_path):
@@ -570,6 +635,36 @@ def test_crash_stderr_redacts_stripe_aws_and_google_keys(monkeypatch, tmp_path):
     assert "FODNN7" not in text
     assert google not in text
     assert "pipe closed" in text
+
+
+def test_reasoning_effort_uses_string_set_config_option(monkeypatch, tmp_path):
+    from grok_acp_client import _reasoning_selection
+
+    state = install_scripted_grok(monkeypatch, _happy_handlers())
+    client = _client(tmp_path)
+    client._create_chat_completion(
+        model="grok-4.7",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort="high",
+        timeout=5,
+    )
+    client._create_chat_completion(
+        model="grok-4.7",
+        messages=[{"role": "user", "content": "hi"}],
+        reasoning_effort="ultra",
+        timeout=5,
+    )
+    requests = stdin_requests(state["procs"][0]) + stdin_requests(state["procs"][1])
+    efforts = [
+        item["params"]["value"]
+        for item in requests
+        if item["method"] == "session/set_config_option" and item["params"].get("configId") == "reasoning_effort"
+    ]
+    assert efforts == ["high", "xhigh"]
+    assert all(not isinstance(value, dict) for value in efforts)
+    session = session_result()
+    assert _reasoning_selection(session, "sess-test", "low") is None
+    assert _reasoning_selection({"configOptions": []}, "sess-test", "high") is False
 
 
 def test_completion_model_is_not_labeled_copilot(monkeypatch, tmp_path):

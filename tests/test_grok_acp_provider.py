@@ -65,6 +65,20 @@ def test_create_client_ignores_copilot_args(monkeypatch):
     client.close()
 
 
+def test_reasoning_effort_follows_hermes_config(monkeypatch):
+    module = _load(monkeypatch)
+    profile = module.grok_acp
+    assert profile.supported_reasoning_efforts("grok-4.7") == ("xhigh", "high", "medium", "low")
+    assert profile.build_api_kwargs_extras(reasoning_config={"enabled": True, "effort": "high"}) == (
+        {}, {"reasoning_effort": "high"},
+    )
+    assert profile.build_api_kwargs_extras(reasoning_config={"enabled": True, "effort": "ultra"}) == (
+        {}, {"reasoning_effort": "xhigh"},
+    )
+    assert profile.build_api_kwargs_extras(reasoning_config={"enabled": False, "effort": "high"}) == ({}, {})
+    assert profile.build_api_kwargs_extras(reasoning_config=None) == ({}, {})
+
+
 def test_chat_path_without_command_kwargs_honors_env(monkeypatch):
     """create_openai_client calls create_client(**client_kwargs) with no command/args."""
     module = _load(monkeypatch)

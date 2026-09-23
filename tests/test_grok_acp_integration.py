@@ -133,6 +133,44 @@ def test_set_config_option_string_value_changes_the_live_model(grok_home, monkey
             proc.kill()
 
 
+def test_set_reasoning_effort_string_value(grok_home, monkeypatch):
+    monkeypatch.delenv("HERMES_GROK_ACP_ARGS", raising=False)
+    monkeypatch.delenv("HERMES_GROK_ACP_COMMAND", raising=False)
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    cwd = grok_home / "reason"
+    cwd.mkdir()
+    proc = _spawn([resolve_grok_command(), *resolve_grok_args()], cwd, os.environ.copy())
+    try:
+        init = _request(proc, "initialize", {
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True}},
+            "clientInfo": {"name": "hermes-agent", "title": "Hermes Agent", "version": "0.0.0"},
+        }, 1)
+        assert "error" not in init
+        created = _request(proc, "session/new", {"cwd": str(cwd), "mcpServers": []}, 2)
+        session = created["result"]
+        option = next(item for item in session["configOptions"] if item["id"] == "reasoning_effort")
+        values = [item["value"] for item in option["options"]]
+        assert {"xhigh", "high", "medium", "low"} <= set(values)
+        target = "high" if option["currentValue"] != "high" else "low"
+        switched = _request(proc, "session/set_config_option", {
+            "sessionId": session["sessionId"], "configId": "reasoning_effort", "value": target,
+        }, 3)
+        assert "error" not in switched, switched.get("error")
+        updated = next(item["currentValue"] for item in switched["result"]["configOptions"] if item["id"] == "reasoning_effort")
+        assert updated == target
+        rejected = _request(proc, "session/set_config_option", {
+            "sessionId": session["sessionId"], "configId": "reasoning_effort", "value": {"value": target},
+        }, 4)
+        assert rejected["error"]["code"] == -32602
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def test_client_lists_models_switches_and_pongs(grok_home, monkeypatch, tmp_path):
     monkeypatch.setenv("GROK_HOME", str(grok_home))
     written: list[str] = []

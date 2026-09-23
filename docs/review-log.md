@@ -87,3 +87,18 @@ Checked that each new test fails if its fix is reverted, by reading the assertio
 - Quoted-empty args: the env value is the two-character string `''`, and `args=[""]` is also rejected.
 
 No further defect in those checks.
+
+## Reasoning effort and the four follow-up findings
+
+Live grok 1.0.41: `grok agent --reasoning-effort low --no-leader stdio` starts the session at `low`. `session/set_config_option` with `"value": "high"` (a string) changes `reasoning_effort` to `high`. The object form is `-32602`. `ultra` is `unknown reasoning_effort value`. An extra field on `session/prompt` is ignored. Effort is therefore a session config option, same as the model, not spawn-time only.
+
+The client applies Hermes' `reasoning_effort` kwarg (from `build_api_kwargs_extras`, which reads `agent.reasoning_effort` / `agent.reasoning_overrides`) with that RPC. `ultra`/`max` clamp to `xhigh`. Disabled reasoning is omitted.
+
+Follow-up fixes, each reverted once so its test failed, then restored:
+
+1. When both scrubber imports fail, the embedded Tier-1 name set still removes `GATEWAY_RELAY_ID`.
+2. A plain `OSError` is `Grok ACP error:`, not the install hint.
+3. `list_models` does not translate a spawn error a second time; `_reraise` returns the same object.
+4. An unterminated quote in `HERMES_GROK_ACP_ARGS` raises `RuntimeError` naming that variable, not a bare `ValueError`.
+
+Post-fix check of those four plus the reasoning RPC found no further defect.

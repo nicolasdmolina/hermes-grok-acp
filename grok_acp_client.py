@@ -39,6 +39,8 @@ Grok-specific facts that are not Copilot's:
 
 from __future__ import annotations
 
+import contextvars
+import logging
 import os
 import re
 import shlex
@@ -53,7 +55,25 @@ _COPILOT_MODEL_LABEL = "copilot-acp"
 _GROK_MODEL_LABEL = "grok-acp"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _FALLBACK_SECRET_KEY = re.compile(r"(?i)(api[_-]?key|token|secret|password|credential)")
+# Exact Tier-1 names the substring regex misses. Used only when
+# tools.environments.local_env_policy cannot be imported. Kept in step with
+# that module's _ALWAYS_STRIP_KEYS; the live set wins when the import works.
+_TIER1_EXACT_KEYS = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY_PATH",
+    "GITHUB_APP_INSTALLATION_ID",
+    "TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN",
+    "SLACK_SIGNING_SECRET", "GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
+    "GATEWAY_RELAY_ID", "GATEWAY_RELAY_SECRET", "GATEWAY_RELAY_DELIVERY_KEY",
+    "HASS_TOKEN", "EMAIL_PASSWORD", "HERMES_DASHBOARD_SESSION_TOKEN",
+    "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY",
+})
+# Advertised by grok 1.0.41 session/new configOptions id reasoning_effort.
+GROK_REASONING_EFFORTS = ("xhigh", "high", "medium", "low")
 _DEFAULT_ARGS = ["agent", "--no-leader", "stdio"]
+_REQUEST_EFFORT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "grok_acp_reasoning_effort", default=None,
+)
+logger = logging.getLogger(__name__)
 # Held only while installing the one-time Popen wrapper, not across fork/exec.
 _SPAWN_LOCK = threading.Lock()
 _SCRUB_CHILD_ENV = threading.local()
@@ -87,6 +107,7 @@ def _fallback_strip_credentials(env: dict[str, str]) -> dict[str, str]:
         always = _ALWAYS_STRIP_KEYS
         blocked = _is_provider_env_blocklisted
     except Exception:
+        always = _TIER1_EXACT_KEYS
         blocked = None
     for key in list(env):
         folded = key.upper()
@@ -180,7 +201,56 @@ def resolve_grok_args() -> list[str]:
     raw = os.getenv("HERMES_GROK_ACP_ARGS", "").strip()
     if not raw:
         return list(_DEFAULT_ARGS)
-    return _nonblank_args(shlex.split(raw)) or list(_DEFAULT_ARGS)
+    try:
+        parsed = shlex.split(raw)
+    except ValueError as exc:
+        detail = _redact_process_text(str(exc))
+        raise RuntimeError(
+            "Grok ACP could not parse HERMES_GROK_ACP_ARGS. "
+            "Check the quoting. The value replaces the full argv "
+            "(default: agent --no-leader stdio). "
+            f"Detail: {detail}"
+        ) from exc
+    return _nonblank_args(parsed) or list(_DEFAULT_ARGS)
+
+
+def _normalize_effort(effort: str | None) -> str | None:
+    """Map a Hermes effort onto grok's advertised set. Unknown levels are omitted."""
+    text = str(effort or "").strip().lower()
+    if not text:
+        return None
+    try:
+        from agent.reasoning_effort import clamp_effort
+    except Exception:
+        return text if text in GROK_REASONING_EFFORTS else None
+    mapped = str(clamp_effort(text, GROK_REASONING_EFFORTS) or "").strip().lower()
+    return mapped if mapped in GROK_REASONING_EFFORTS else None
+
+
+def _reasoning_selection(session: dict, session_id: str, effort: str):
+    """Return the set_config request, ``None`` when already selected, or ``False`` if unsupported."""
+    option = next(
+        (
+            item for item in (session.get("configOptions") or [])
+            if isinstance(item, dict) and item.get("id") == "reasoning_effort"
+        ),
+        None,
+    )
+    if option is None:
+        return False
+    values = {
+        str(item.get("value"))
+        for item in (option.get("options") or [])
+        if isinstance(item, dict) and item.get("value")
+    }
+    if effort not in values:
+        return False
+    if str(option.get("currentValue") or "") == effort:
+        return None
+    return (
+        "session/set_config_option",
+        {"sessionId": session_id, "configId": "reasoning_effort", "value": effort},
+    )
 
 
 def _normalize_model(model: str | None) -> str | None:
@@ -271,9 +341,17 @@ class GrokACPClient(CopilotACPClient):
         return type(exc)(text)
 
     def _reraise(self, exc: BaseException) -> None:
+        # list_models and _run_prompt wrap _spawn, which already translated.
+        # A second pass must not rewrite the message again.
+        if getattr(exc, "_grok_acp_translated", False):
+            raise exc
         translated = self._translate_error(exc)
         if translated is exc:
             raise exc
+        try:
+            translated._grok_acp_translated = True  # type: ignore[attr-defined]
+        except Exception:
+            pass
         raise translated from exc
 
     def _spawn(self):
@@ -293,16 +371,62 @@ class GrokACPClient(CopilotACPClient):
             _SCRUB_CHILD_ENV.active = False
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+        from agent.copilot_acp_client import _model_selection_request
+
+        requested_model = _normalize_model(model)
+        effort = _REQUEST_EFFORT.get()
         try:
-            return super()._run_prompt(
-                prompt_text, timeout_seconds=timeout_seconds, model=_normalize_model(model),
-            )
+            with self._session(timeout_seconds) as (session, request):
+                session_id = str(session.get("sessionId") or "").strip()
+                if requested_model and requested_model != "copilot-acp":
+                    try:
+                        if (selection := _model_selection_request(session, requested_model)) is not None:
+                            request(*selection)
+                        else:
+                            logger.warning(
+                                "Grok ACP does not offer model %r; using the session default.",
+                                requested_model,
+                            )
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        logger.warning(
+                            "Grok ACP model selection for %r failed; continuing with the session default: %s",
+                            requested_model, _redact_process_text(str(exc)),
+                        )
+                if effort:
+                    try:
+                        selection = _reasoning_selection(session, session_id, effort)
+                        if selection is False:
+                            logger.warning(
+                                "Grok ACP does not offer reasoning effort %r; using the session default.",
+                                effort,
+                            )
+                        elif selection is not None:
+                            request(*selection)
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        logger.warning(
+                            "Grok ACP reasoning selection for %r failed; continuing with the session default: %s",
+                            effort, _redact_process_text(str(exc)),
+                        )
+                text_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                request(
+                    "session/prompt",
+                    {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]},
+                    text_parts=text_parts,
+                    reasoning_parts=reasoning_parts,
+                )
+                return "".join(text_parts), "".join(reasoning_parts)
         except (RuntimeError, TimeoutError, OSError) as exc:
             self._reraise(exc)
 
     def _create_chat_completion(self, *, model=None, messages=None, **kwargs):
         requested = _normalize_model(model)
-        result = super()._create_chat_completion(model=requested, messages=messages, **kwargs)
+        effort = _normalize_effort(kwargs.pop("reasoning_effort", None))
+        token = _REQUEST_EFFORT.set(effort)
+        try:
+            result = super()._create_chat_completion(model=requested, messages=messages, **kwargs)
+        finally:
+            _REQUEST_EFFORT.reset(token)
         return _relabel_completion(result, requested or _GROK_MODEL_LABEL)
 
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:

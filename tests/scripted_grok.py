@@ -132,7 +132,12 @@ def session_result(current: str = "grok-4.7", models: tuple[str, ...] = ("grok-4
                 "id": "reasoning_effort",
                 "category": "thought_level",
                 "currentValue": "low",
-                "options": [{"value": "low", "name": "Low"}],
+                "options": [
+                    {"value": "xhigh", "name": "Extra High"},
+                    {"value": "high", "name": "High"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "low", "name": "Low"},
+                ],
             },
         ],
         "models": {
