@@ -95,6 +95,17 @@ def test_chat_path_without_command_kwargs_honors_env(monkeypatch):
     client.close()
 
 
+def test_discover_models_reuses_fetch_models(monkeypatch):
+    module = _load(monkeypatch)
+    monkeypatch.setattr(module.grok_acp, "fetch_models", lambda **kwargs: ["grok-4.7", "grok-4.5"])
+    assert module.grok_acp.discover_models(timeout=3) == [
+        {"id": "grok-4.7", "label": "grok-4.7", "note": ""},
+        {"id": "grok-4.5", "label": "grok-4.5", "note": ""},
+    ]
+    monkeypatch.setattr(module.grok_acp, "fetch_models", lambda **kwargs: None)
+    assert module.grok_acp.discover_models() is None
+
+
 def test_fetch_models_reads_the_session_and_hides_failures(monkeypatch):
     module = _load(monkeypatch)
 

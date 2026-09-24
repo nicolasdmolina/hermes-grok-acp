@@ -23,7 +23,7 @@ mkdir -p "${HERMES_HOME:-$HOME/.hermes}/plugins/model-providers"
 cp -a hermes-grok-acp "${HERMES_HOME:-$HOME/.hermes}/plugins/model-providers/grok-acp"
 ```
 
-The next Hermes process registers the `grok-acp` provider. Auth is the `grok` CLI's own login (`~/.grok`, or `GROK_HOME`). This plugin does not take an API key.
+The next Hermes process registers the `grok-acp` provider. Auth is the `grok` CLI's own login (`~/.grok`, or `GROK_HOME`). This plugin does not take an API key. `hermes model` asks `grok models` whether that login exists and, on a terminal, runs `grok login` when it does not. The model list is the same short ACP `session/new` probe as `fetch_models`.
 
 ```yaml
 model:

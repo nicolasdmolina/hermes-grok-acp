@@ -75,6 +75,27 @@ class GrokACPProfile(ProviderProfile):
             return {}, {}
         return {}, {"reasoning_effort": mapped}
 
+    def setup_status(self, **kwargs: Any) -> dict[str, Any]:
+        """Login check for ``hermes model``. Runs ``grok models``; does not start an ACP session."""
+        from .grok_acp_client import grok_setup_status
+
+        return grok_setup_status(**kwargs)
+
+    def discover_models(self, **kwargs: Any) -> list[dict[str, str]] | None:
+        """The account's live picker as ``[{id, label, note}]``, same ids as :meth:`fetch_models`.
+
+        None when that probe fails, so setup keeps ``fallback_models``.
+        """
+        timeout = float(kwargs.get("timeout") or 15)
+        ids = self.fetch_models(
+            api_key=kwargs.get("api_key"),
+            base_url=kwargs.get("base_url"),
+            timeout=timeout,
+        )
+        if not ids:
+            return None
+        return [{"id": model_id, "label": model_id, "note": ""} for model_id in ids]
+
     def fetch_models(
         self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 15.0
     ) -> list[str] | None:

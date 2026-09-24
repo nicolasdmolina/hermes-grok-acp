@@ -44,7 +44,8 @@ import logging
 import os
 import re
 import shlex
-import threading
+import shutil
+import subprocess
 from typing import Any
 
 from agent.copilot_acp_client import CopilotACPClient
@@ -74,9 +75,8 @@ _REQUEST_EFFORT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "grok_acp_reasoning_effort", default=None,
 )
 logger = logging.getLogger(__name__)
-# Held only while installing the one-time Popen wrapper, not across fork/exec.
-_SPAWN_LOCK = threading.Lock()
-_SCRUB_CHILD_ENV = threading.local()
+_LOGGED_IN = re.compile(r"(?i)you are logged in(?: with (?P<plan>[^\n]+))?")
+_NOT_AUTHENTICATED = re.compile(r"(?i)you are not authenticated|authentication required")
 
 
 def _redact_process_text(text: str) -> str:
@@ -145,28 +145,6 @@ def _nonblank_args(value: list[str] | tuple | None) -> list[str] | None:
     return cleaned or None
 
 
-def _ensure_scrubbing_popen(mod) -> None:
-    """Install one stable Popen wrapper. Do not stack a new closure per spawn."""
-    with _SPAWN_LOCK:
-        current = mod.subprocess.Popen
-        if getattr(current, "_grok_acp_scrubs_child_env", False):
-            return
-
-        def _popen(cmd, **kwargs):
-            # Fail closed: a spawn with no env= inherits os.environ, which is
-            # exactly the credential set this wrapper exists to remove.
-            if getattr(_SCRUB_CHILD_ENV, "active", False):
-                env = kwargs.get("env")
-                if not isinstance(env, dict):
-                    env = dict(os.environ)
-                kwargs["env"] = _strip_provider_credentials(env)
-            return current(cmd, **kwargs)
-
-        _popen._grok_acp_scrubs_child_env = True
-        _popen._grok_acp_original = current
-        mod.subprocess.Popen = _popen
-
-
 def _relabel_completion(result: Any, label: str) -> Any:
     """Replace the inherited ``copilot-acp`` model label. Leave a real model id alone."""
     def _apply(obj: Any) -> None:
@@ -212,6 +190,76 @@ def resolve_grok_args() -> list[str]:
             f"Detail: {detail}"
         ) from exc
     return _nonblank_args(parsed) or list(_DEFAULT_ARGS)
+
+
+def resolve_grok_executable(command: str | None = None) -> str | None:
+    """Absolute executable, or None when the override / ``grok`` is not runnable."""
+    raw = (command or resolve_grok_command()).strip()
+    if not raw:
+        return None
+    if os.path.isabs(raw) or raw.startswith("."):
+        return raw if os.access(raw, os.X_OK) else None
+    return shutil.which(raw)
+
+
+def _probe_env(env: dict[str, str] | None) -> dict[str, str]:
+    """Child env for ``grok models`` / ``grok login``. Same credential scrub as the ACP spawn."""
+    from agent.copilot_acp_client import _build_subprocess_env
+
+    base = dict(env) if env is not None else _build_subprocess_env()
+    return _strip_provider_credentials(base)
+
+
+def grok_setup_status(
+    *, command: str | None = None, env: dict[str, str] | None = None, timeout: float = 20,
+) -> dict[str, Any]:
+    """``{available, logged_in, plan, detail, login_command}`` from ``grok models``.
+
+    ``grok models`` is a local listing, not an inference request. Logged-out it
+    still prints a generic catalog and says ``You are not authenticated``.
+    """
+    executable = resolve_grok_executable(command)
+    if executable is None:
+        return {
+            "available": False,
+            "logged_in": False,
+            "plan": "",
+            "detail": (
+                "Grok CLI is not installed (no `grok` on PATH). "
+                "Install it from https://x.ai/grok or set HERMES_GROK_ACP_COMMAND."
+            ),
+            "login_command": None,
+        }
+    login_command = [executable, "login"]
+    try:
+        run = subprocess.run(
+            [executable, "models"],
+            env=_probe_env(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        text = _redact_process_text(f"{run.stdout}\n{run.stderr}")
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    logged_in = bool(_LOGGED_IN.search(text)) and not _NOT_AUTHENTICATED.search(text)
+    plan = ""
+    if logged_in:
+        match = _LOGGED_IN.search(text)
+        plan = (match.group("plan") or "").strip().rstrip(".") if match else ""
+    detail = "" if logged_in else (
+        "Grok CLI is installed but not logged in. Run `grok login`, then select this provider again."
+    )
+    return {
+        "available": True,
+        "logged_in": logged_in,
+        "plan": plan,
+        "detail": detail,
+        "login_command": login_command,
+    }
 
 
 def _normalize_effort(effort: str | None) -> str | None:
@@ -355,20 +403,49 @@ class GrokACPClient(CopilotACPClient):
         raise translated from exc
 
     def _spawn(self):
-        import agent.copilot_acp_client as copilot_mod
+        """Start grok with a scrubbed env. Leaves ``subprocess.Popen`` itself alone.
 
-        # Install once, under a lock that is not held across the subprocess
-        # start. A per-call swap captured outside the lock let a second spawn
-        # freeze a stale wrapper in place of subprocess.Popen.
-        _ensure_scrubbing_popen(copilot_mod)
-        _SCRUB_CHILD_ENV.active = True
-        try:
+        Replacing the stdlib class with a function makes ``isinstance(proc, subprocess.Popen)``
+        raise ``TypeError`` for every later spawn in the process. This override calls ``Popen``
+        and always passes ``env``; it does not assign back onto the subprocess module.
+        """
+        import agent.copilot_acp_client as copilot_mod
+        from agent.copilot_acp_client import _acp_supported, _build_subprocess_env
+
+        if _acp_supported(self._acp_command, self._acp_args) is False:
+            preview = " ".join(self._acp_args[:3]) if self._acp_args else "(none)"
             try:
-                return super()._spawn()
-            except (RuntimeError, TimeoutError, OSError) as exc:
+                raise RuntimeError(
+                    f"ACP transport not supported by '{self._acp_command}': `{preview}` is rejected as an unknown option."
+                )
+            except RuntimeError as exc:
                 self._reraise(exc)
-        finally:
-            _SCRUB_CHILD_ENV.active = False
+        env = _strip_provider_credentials(_build_subprocess_env())
+        try:
+            from hermes_cli._subprocess_compat import windows_hide_flags
+
+            proc = copilot_mod.subprocess.Popen(
+                [self._acp_command] + self._acp_args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=self._acp_cwd,
+                env=env,
+                creationflags=windows_hide_flags(),
+            )
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            self._reraise(exc)
+        if proc.stdin is None or proc.stdout is None:
+            proc.kill()
+            self._reraise(RuntimeError("Grok ACP process did not expose stdin/stdout pipes."))
+        with self._active_process_lock:
+            self._active_processes.add(proc)
+            self.is_closed = False
+        return proc
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
         from agent.copilot_acp_client import _model_selection_request

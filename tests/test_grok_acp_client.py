@@ -446,24 +446,19 @@ def test_credential_scrub_does_not_apply_to_other_threads(monkeypatch, tmp_path)
     assert side["env"]["OPENAI_API_KEY"] == "sk-side-kept"
 
 
-def test_scrub_when_popen_is_called_without_env(monkeypatch, tmp_path):
-    """Fail closed: a Popen that omits env= must not inherit os.environ raw."""
+def test_spawn_always_passes_a_scrubbed_env(monkeypatch, tmp_path):
+    """The grok child gets an env dict. Nothing is inherited raw, and Popen is not replaced."""
     import agent.copilot_acp_client as copilot_mod
-    from agent.copilot_acp_client import CopilotACPClient
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-no-env-kwarg-leak")
     monkeypatch.setenv("GATEWAY_RELAY_ID", "relay-id-should-not-pass")
     captured = {}
-
-    def bare_spawn(self):
-        return copilot_mod.subprocess.Popen(["grok-missing-env"])
 
     def _popen(cmd, **kwargs):
         captured["has_env"] = "env" in kwargs
         captured["env"] = dict(kwargs.get("env") or {})
         raise FileNotFoundError("missing")
 
-    monkeypatch.setattr(CopilotACPClient, "_spawn", bare_spawn)
     monkeypatch.setattr(copilot_mod.subprocess, "Popen", _popen)
     with pytest.raises(RuntimeError, match="Could not start Grok ACP command"):
         GrokACPClient(acp_cwd=str(tmp_path))._spawn()
@@ -474,10 +469,12 @@ def test_scrub_when_popen_is_called_without_env(monkeypatch, tmp_path):
     assert "GATEWAY_RELAY_ID" not in captured["env"]
     assert "sk-no-env-kwarg-leak" not in blob
     assert "relay-id-should-not-pass" not in blob
+    assert copilot_mod.subprocess.Popen is _popen
+    assert not getattr(_popen, "_grok_acp_scrubs_child_env", False)
 
 
-def test_concurrent_spawns_do_not_stack_popen_wrappers(monkeypatch, tmp_path):
-    """The install lock must not be held across Popen, and must not chain wrappers."""
+def test_concurrent_spawns_do_not_replace_popen(monkeypatch, tmp_path):
+    """Two spawns may sit inside Popen together, and neither rebinds the class."""
     import threading
 
     import agent.copilot_acp_client as copilot_mod
@@ -509,13 +506,8 @@ def test_concurrent_spawns_do_not_stack_popen_wrappers(monkeypatch, tmp_path):
     for thread in threads:
         thread.join(timeout=5)
     assert not errors, errors
-    current = copilot_mod.subprocess.Popen
-    depth = 0
-    while getattr(current, "_grok_acp_scrubs_child_env", False):
-        depth += 1
-        current = current._grok_acp_original
-        assert depth <= 1
-    assert current is _popen
+    assert copilot_mod.subprocess.Popen is _popen
+    assert not getattr(_popen, "_grok_acp_scrubs_child_env", False)
 
 
 def test_fallback_strip_keeps_tier1_names_when_policy_import_also_fails(monkeypatch):
@@ -706,6 +698,46 @@ def test_crash_stderr_does_not_echo_secrets(monkeypatch, tmp_path):
     assert "abc123def456" not in text
     assert "eyJhbGci" not in text
     assert "pipe closed" in text
+
+
+def test_setup_status_reports_login_from_grok_models(monkeypatch, tmp_path):
+    from grok_acp_client import grok_setup_status
+
+    binary = tmp_path / "grok"
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    binary.chmod(0o755)
+
+    def _run(cmd, **kwargs):
+        assert cmd[0] == str(binary)
+        assert cmd[1:] == ["models"]
+        assert "OPENAI_API_KEY" not in (kwargs.get("env") or {})
+        text = monkeypatch_text["stdout"]
+        return type("P", (), {"returncode": 0, "stdout": text, "stderr": ""})()
+
+    monkeypatch_text = {}
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-setup-should-not-pass")
+    monkeypatch.setattr("grok_acp_client.subprocess.run", _run)
+
+    monkeypatch_text["stdout"] = "You are logged in with grok.com.\n\nAvailable models:\n  * grok-4.7 (default)\n"
+    logged_in = grok_setup_status(command=str(binary))
+    assert logged_in["available"] is True
+    assert logged_in["logged_in"] is True
+    assert logged_in["plan"] == "grok.com"
+    assert logged_in["login_command"] == [str(binary), "login"]
+    assert logged_in["detail"] == ""
+
+    monkeypatch_text["stdout"] = "You are not authenticated.\n\nAvailable models:\n  * grok-4.6 (default)\n"
+    logged_out = grok_setup_status(command=str(binary))
+    assert logged_out["available"] is True
+    assert logged_out["logged_in"] is False
+    assert "grok login" in logged_out["detail"]
+    assert logged_out["login_command"] == [str(binary), "login"]
+
+    missing = grok_setup_status(command=str(tmp_path / "missing-grok"))
+    assert missing["available"] is False
+    assert missing["logged_in"] is False
+    assert missing["login_command"] is None
+    assert "not installed" in missing["detail"]
 
 
 def test_acp_flag_in_custom_args_is_rejected(monkeypatch, tmp_path):
