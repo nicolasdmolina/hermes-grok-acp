@@ -456,3 +456,100 @@ def test_a_bridge_write_ends_the_progress_segment(monkeypatch, tmp_path):
 
     completion, _ = _complete(monkeypatch, tmp_path, prompt)
     assert completion.choices[0].message.content == "[Grok ran its tools but did not write a final answer.]"
+
+
+# Review round 4.
+
+FAKE_GROK = r'''
+import json, subprocess, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        result = {"sessionId": "s"}
+    elif method == "session/prompt":
+        subprocess.Popen(["/bin/sh", "-c", "sleep 1.5; touch " + sys.argv[1]])
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call", "toolCallId": "t", "title": "sleep", "kind": "execute"}}}), flush=True)
+        continue
+    elif rid is None:
+        continue
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
+'''
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "killpg"), reason="POSIX process groups")
+def test_cancel_stops_commands_grok_started(tmp_path):
+    import sys
+
+    script = tmp_path / "fake_grok.py"
+    script.write_text(FAKE_GROK)
+    marker = tmp_path / "late-write"
+    client = GrokACPClient(acp_cwd=str(tmp_path), acp_command=sys.executable, acp_args=[str(script), str(marker)])
+    errors = []
+
+    def run():
+        try:
+            client.chat.completions.create(model="grok-4.7", messages=[{"role": "user", "content": "hi"}], timeout=30,
+                                           tools=[{"type": "function", "function": {"name": "x", "parameters": {}}}])
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while not client._active_processes and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.5)
+    client.cancel()
+    worker.join(5)
+    time.sleep(2)
+    assert not marker.exists()
+    assert errors
+
+
+def test_a_forbidden_tool_fails_the_turn_even_if_grok_says_end_turn(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _update(proc, READ_CALL)
+        _say(proc, "OK")
+        proc.result(req, {"stopReason": "end_turn"})
+
+    monkeypatch.setattr(GrokACPClient, "_stop", lambda self, proc: None)
+    with pytest.raises(RuntimeError, match="allows no tools"):
+        _complete(monkeypatch, tmp_path, prompt, tools=None)
+
+
+def test_a_broken_pipe_after_dispatch_is_not_replayed_or_handed_off(monkeypatch, tmp_path):
+    from agent.error_classifier import classify_api_error
+    from providers import register_provider
+
+    def prompt(proc, req):
+        def broken(data):
+            raise BrokenPipeError(32, "Broken pipe")
+        proc.write = broken
+        proc.push({"jsonrpc": "2.0", "id": 9, "method": "fs/read_text_file", "params": {"path": str(tmp_path / "a")}})
+
+    with pytest.raises(RuntimeError) as raised:
+        _complete(monkeypatch, tmp_path, prompt)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    register_provider(_profile())
+    verdict = classify_api_error(raised.value, provider="grok-acp", model="grok-4.7", base_url="acp://grok")
+    assert verdict.retryable is False and verdict.should_fallback is False
+
+
+def test_a_bridge_read_ends_the_progress_segment(monkeypatch, tmp_path):
+    (tmp_path / "a.md").write_text("hello")
+
+    def prompt(proc, req):
+        _say(proc, "I will read the file.")
+        proc.push({"jsonrpc": "2.0", "id": 9, "method": "fs/read_text_file", "params": {"path": str(tmp_path / "a.md")}})
+        time.sleep(0.3)
+        _say(proc, "It says hello.")
+        proc.result(req, {"stopReason": "end_turn"})
+
+    completion, _ = _complete(monkeypatch, tmp_path, prompt)
+    assert completion.choices[0].message.content == "It says hello."

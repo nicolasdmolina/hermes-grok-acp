@@ -46,6 +46,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -167,6 +168,16 @@ def _changes_note(turn: _Turn) -> str:
         return ""
     listed = "; ".join(changes[:8]) + (f"; and {len(changes) - 8} more" if len(changes) > 8 else "")
     return f" Grok had already started or completed these actions, so check them before resending: {listed}."
+
+
+def _blocked_error(turn: _Turn) -> RuntimeError:
+    error = RuntimeError(
+        f"Grok ACP stopped Grok's own tool '{turn.blocked_tool}' because this request allows no tools."
+        + _changes_note(turn)
+    )
+    error.grok_blocked_tool = True  # type: ignore[attr-defined]
+    error.grok_changed_state = bool(turn.changes())  # type: ignore[attr-defined]
+    return error
 
 
 def _split_images(messages: list[Any]) -> tuple[list[Any], list[dict]]:
@@ -599,6 +610,7 @@ class GrokACPClient(CopilotACPClient):
                 cwd=self._acp_cwd,
                 env=env,
                 creationflags=windows_hide_flags(),
+                start_new_session=os.name == "posix",
             )
         except (RuntimeError, TimeoutError, OSError) as exc:
             self._reraise(exc)
@@ -690,7 +702,7 @@ class GrokACPClient(CopilotACPClient):
                 action = turn.track(update)
                 if not turn.tools_allowed and not turn.blocked_tool:
                     turn.blocked_tool = action.title
-                    self._terminate_process(process)
+                    self._stop(process)
             return True
         if isinstance(method, str) and method != "session/update" and "id" not in msg:
             return True
@@ -698,13 +710,14 @@ class GrokACPClient(CopilotACPClient):
             path = str((msg.get("params") or {}).get("path") or "")
             if not turn.tools_allowed:
                 turn.blocked_tool = turn.blocked_tool or method
-                self._terminate_process(process)
+                self._stop(process)
                 return True
-            if method == "fs/write_text_file":
-                if any(turn.segments[-1]):
-                    turn.segments.append([])
-                turn.actions[f"fs-write-{len(turn.actions)}"] = _NativeAction(
-                    title=f"Write `{path}`", kind="edit", read_only=False)
+            if any(turn.segments[-1]):
+                turn.segments.append([])
+            writes = method == "fs/write_text_file"
+            turn.actions[f"fs-{len(turn.actions)}"] = _NativeAction(
+                title=f"{'Write' if writes else 'Read'} `{path}`", kind="edit" if writes else "read",
+                read_only=not writes)
         if method == "_x.ai/ask_user_question" and process.stdin is not None:
             reply = _ASK_USER_REPLY if turn is None or turn.tools_allowed else (
                 "Hermes cannot show Grok's question dialog. Ask the question in your reply.")
@@ -728,7 +741,17 @@ class GrokACPClient(CopilotACPClient):
             self._cancelled = True
             procs = tuple(self._active_processes)
         for proc in procs:
-            self._terminate_process(proc)
+            self._stop(proc)
+
+    def _stop(self, proc) -> None:
+        """End grok and everything it started. grok runs in its own process group on POSIX."""
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and hasattr(os, "killpg"):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        self._terminate_process(proc)
 
     def _create_chat_completion(
         self, *, model=None, messages=None, timeout=None, tools=None, tool_choice=None, stream=False, **kwargs,
@@ -750,16 +773,10 @@ class GrokACPClient(CopilotACPClient):
             self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=requested)
         except (RuntimeError, TimeoutError, OSError) as exc:
             if turn.blocked_tool:
-                blocked = RuntimeError(
-                    f"Grok ACP stopped Grok's own tool '{turn.blocked_tool}' because this request allows no tools."
-                    + _changes_note(turn)
-                )
-                blocked.grok_blocked_tool = True  # type: ignore[attr-defined]
-                blocked.grok_changed_state = bool(turn.changes())  # type: ignore[attr-defined]
-                raise blocked from exc
+                raise _blocked_error(turn) from exc
             note = _changes_note(turn)
-            died = isinstance(exc, TimeoutError) or "exited early" in str(exc)
-            if not note and turn.dispatched and turn.tools_allowed and died:
+            reported_by_grok = "session/prompt failed" in str(exc)
+            if not note and turn.dispatched and turn.tools_allowed and not reported_by_grok:
                 note = " Grok stopped mid-run, so it may already have changed files. Check before resending."
             if not note:
                 raise
@@ -770,6 +787,8 @@ class GrokACPClient(CopilotACPClient):
             _REQUEST_EFFORT.reset(effort_token)
             _TURN.reset(turn_token)
 
+        if turn.blocked_tool:
+            raise _blocked_error(turn)
         result = turn.result or {}
         meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
         texts = turn.texts()
