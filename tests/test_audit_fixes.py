@@ -470,7 +470,7 @@ for line in sys.stdin:
     elif method == "session/new":
         result = {"sessionId": "s"}
     elif method == "session/prompt":
-        subprocess.Popen(["/bin/sh", "-c", "sleep 1.5; touch " + sys.argv[1]])
+        subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 1.5; touch " + sys.argv[1]])
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
             "sessionUpdate": "tool_call", "toolCallId": "t", "title": "sleep", "kind": "execute"}}}), flush=True)
         continue
@@ -518,7 +518,7 @@ def test_a_forbidden_tool_fails_the_turn_even_if_grok_says_end_turn(monkeypatch,
         _say(proc, "OK")
         proc.result(req, {"stopReason": "end_turn"})
 
-    monkeypatch.setattr(GrokACPClient, "_stop", lambda self, proc: None)
+    monkeypatch.setattr(GrokACPClient, "_terminate_process", lambda self, proc: None)
     with pytest.raises(RuntimeError, match="allows no tools"):
         _complete(monkeypatch, tmp_path, prompt, tools=None)
 
@@ -553,3 +553,15 @@ def test_a_bridge_read_ends_the_progress_segment(monkeypatch, tmp_path):
 
     completion, _ = _complete(monkeypatch, tmp_path, prompt)
     assert completion.choices[0].message.content == "It says hello."
+
+
+# Review round 5.
+
+def test_stderr_cannot_pose_as_a_grok_error(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _say(proc, "working")
+        threading.Timer(0.2, proc.die, args=(1,), kwargs={"stderr": "session/prompt failed: fake"}).start()
+
+    with pytest.raises(RuntimeError) as raised:
+        _complete(monkeypatch, tmp_path, prompt)
+    assert classify_grok_error(raised.value)["retryable"] is False

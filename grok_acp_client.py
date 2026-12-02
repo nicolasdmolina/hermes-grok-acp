@@ -39,6 +39,7 @@ Grok-specific facts that are not Copilot's:
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import logging
@@ -123,6 +124,7 @@ class _Turn:
     actions: dict[str, _NativeAction] = field(default_factory=dict)
     blocked_tool: str = ""
     dispatched: bool = False
+    grok_error: bool = False
     session_id: str = ""
     result: dict | None = None
 
@@ -681,6 +683,8 @@ class GrokACPClient(CopilotACPClient):
     def _request_error(self, method: str, err: Any) -> str:
         """Keep JSON-RPC ``data``. Grok puts the real reason there ("Rate limited" alone says nothing)."""
         text = super()._request_error(method, err)
+        if (turn := _TURN.get()) is not None and method == "session/prompt":
+            turn.grok_error = True
         data = err.get("data") if isinstance(err, dict) else None
         if data:
             text = f"{text}. {_redact_process_text(data if isinstance(data, str) else json.dumps(data))}"
@@ -702,7 +706,7 @@ class GrokACPClient(CopilotACPClient):
                 action = turn.track(update)
                 if not turn.tools_allowed and not turn.blocked_tool:
                     turn.blocked_tool = action.title
-                    self._stop(process)
+                    self._terminate_process(process)
             return True
         if isinstance(method, str) and method != "session/update" and "id" not in msg:
             return True
@@ -710,7 +714,7 @@ class GrokACPClient(CopilotACPClient):
             path = str((msg.get("params") or {}).get("path") or "")
             if not turn.tools_allowed:
                 turn.blocked_tool = turn.blocked_tool or method
-                self._stop(process)
+                self._terminate_process(process)
                 return True
             if any(turn.segments[-1]):
                 turn.segments.append([])
@@ -741,17 +745,23 @@ class GrokACPClient(CopilotACPClient):
             self._cancelled = True
             procs = tuple(self._active_processes)
         for proc in procs:
-            self._stop(proc)
+            self._terminate_process(proc)
 
-    def _stop(self, proc) -> None:
-        """End grok and everything it started. grok runs in its own process group on POSIX."""
+    def _terminate_process(self, proc) -> None:
+        """End grok and everything it started, on every teardown path (finish, timeout, cancel).
+
+        grok runs in its own process group on POSIX. The group gets SIGTERM, grok gets the
+        inherited terminate-then-kill, and whatever is left in the group gets SIGKILL.
+        """
         pid = getattr(proc, "pid", None)
-        if isinstance(pid, int) and hasattr(os, "killpg"):
-            try:
+        group = isinstance(pid, int) and hasattr(os, "killpg")
+        if group:
+            with contextlib.suppress(OSError):
                 os.killpg(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        self._terminate_process(proc)
+        super()._terminate_process(proc)
+        if group:
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
 
     def _create_chat_completion(
         self, *, model=None, messages=None, timeout=None, tools=None, tool_choice=None, stream=False, **kwargs,
@@ -775,7 +785,7 @@ class GrokACPClient(CopilotACPClient):
             if turn.blocked_tool:
                 raise _blocked_error(turn) from exc
             note = _changes_note(turn)
-            reported_by_grok = "session/prompt failed" in str(exc)
+            reported_by_grok = turn.grok_error
             if not note and turn.dispatched and turn.tools_allowed and not reported_by_grok:
                 note = " Grok stopped mid-run, so it may already have changed files. Check before resending."
             if not note:
