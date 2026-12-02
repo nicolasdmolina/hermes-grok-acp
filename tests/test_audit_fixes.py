@@ -364,3 +364,56 @@ def test_stream_chunks_carry_the_native_id(monkeypatch, tmp_path):
 
     chunks, _ = _complete(monkeypatch, tmp_path, prompt, stream=True)
     assert {chunk.id for chunk in chunks} == {PONG_META["sessionId"]}
+
+
+# Review round 2.
+
+def test_cancel_during_spawn_stops_the_child_before_the_prompt(monkeypatch, tmp_path):
+    from scripted_grok import ScriptedGrok
+
+    client = GrokACPClient(acp_cwd=str(tmp_path))
+    procs = []
+
+    def slow_popen(cmd, **kwargs):
+        client.cancel()
+        proc = ScriptedGrok(_handlers(lambda p, r: p.result(r, {"stopReason": "end_turn"})))
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("agent.copilot_acp_client.subprocess.Popen", slow_popen)
+    with pytest.raises(RuntimeError, match="cancelled while grok was starting"):
+        client.chat.completions.create(model="grok-4.7", messages=[{"role": "user", "content": "hi"}], timeout=5)
+    assert procs[0].poll() is not None
+    assert procs[0].stdin_chunks == []
+
+
+def test_tools_without_a_final_answer_say_so(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _say(proc, "Editing the essay now.")
+        _update(proc, WRITE_CALL)
+        _update(proc, WRITE_DONE)
+        proc.result(req, {"stopReason": "end_turn"})
+
+    completion, _ = _complete(monkeypatch, tmp_path, prompt)
+    message = completion.choices[0].message
+    assert message.content == "[Grok ran its tools but did not write a final answer.]"
+    assert "Editing the essay now." in message.reasoning
+
+
+def test_a_failed_edit_still_counts_as_a_possible_change(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _update(proc, WRITE_CALL)
+        _update(proc, {**WRITE_DONE, "status": "failed"})
+        proc.fail(req, code=-32003, message="Rate limited", data=QUOTA_DATA)
+
+    with pytest.raises(RuntimeError) as raised:
+        _complete(monkeypatch, tmp_path, prompt)
+    assert classify_grok_error(raised.value) == {
+        "reason": "server_error", "retryable": False, "should_fallback": False}
+
+
+def test_blocked_tool_is_not_retried(monkeypatch, tmp_path):
+    with pytest.raises(RuntimeError) as raised:
+        _complete(monkeypatch, tmp_path, lambda p, r: (_update(p, READ_CALL), time.sleep(0.5)), tools=None)
+    assert classify_grok_error(raised.value) == {
+        "reason": "server_error", "retryable": False, "should_fallback": True}

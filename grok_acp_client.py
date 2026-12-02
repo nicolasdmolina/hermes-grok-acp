@@ -47,6 +47,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -147,8 +148,11 @@ class _Turn:
         return action
 
     def changes(self) -> list[str]:
-        """Actions that may have changed something: not read-only and not reported as failed."""
-        return [a.title for a in self.actions.values() if a.status != "failed" and not a.read_only]
+        """Actions that may have changed something: any non-read-only tool that started.
+
+        A failed edit can still have written part of a file, so failure does not clear it.
+        """
+        return [a.title for a in self.actions.values() if not a.read_only]
 
     def texts(self) -> list[str]:
         return ["".join(parts) for parts in self.segments if "".join(parts).strip()]
@@ -240,6 +244,8 @@ def classify_grok_error(error: BaseException, *, message: str = "", **_: Any) ->
     text = f"{message} {error}"
     if getattr(error, "grok_changed_state", False):
         return {"reason": "server_error", "retryable": False, "should_fallback": False}
+    if getattr(error, "grok_blocked_tool", False):
+        return {"reason": "server_error", "retryable": False, "should_fallback": True}
     if _QUOTA_EXHAUSTED.search(text):
         return {"reason": "billing", "retryable": False, "should_fallback": True}
     return None
@@ -464,6 +470,8 @@ def _normalize_model(model: str | None) -> str | None:
 class GrokACPClient(CopilotACPClient):
     """OpenAI-client-compatible facade driving ``grok agent --no-leader stdio``."""
 
+    _cancelled_at = float("-inf")
+
     def __init__(
         self,
         *,
@@ -564,6 +572,8 @@ class GrokACPClient(CopilotACPClient):
         import agent.copilot_acp_client as copilot_mod
         from agent.copilot_acp_client import _acp_supported, _build_subprocess_env
 
+        spawn_started = time.monotonic()
+
         if _acp_supported(self._acp_command, self._acp_args) is False:
             preview = " ".join(self._acp_args[:3]) if self._acp_args else "(none)"
             try:
@@ -597,6 +607,10 @@ class GrokACPClient(CopilotACPClient):
         with self._active_process_lock:
             self._active_processes.add(proc)
             self.is_closed = False
+            cancelled = self._cancelled_at > spawn_started
+        if cancelled:
+            self._release_process(proc)
+            self._reraise(RuntimeError("Grok ACP request was cancelled while grok was starting."))
         return proc
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
@@ -688,8 +702,10 @@ class GrokACPClient(CopilotACPClient):
                 turn.actions[f"fs-write-{len(turn.actions)}"] = _NativeAction(
                     title=f"Write `{path}`", kind="edit", read_only=False)
         if method == "_x.ai/ask_user_question" and process.stdin is not None:
+            reply = _ASK_USER_REPLY if turn is None or turn.tools_allowed else (
+                "Hermes cannot show Grok's question dialog. Ask the question in your reply.")
             process.stdin.write(json.dumps(
-                {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32601, "message": _ASK_USER_REPLY}}
+                {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32601, "message": reply}}
             ) + "\n")
             process.stdin.flush()
             return True
@@ -699,8 +715,12 @@ class GrokACPClient(CopilotACPClient):
         )
 
     def cancel(self) -> None:
-        """Hermes calls this on interrupt. Stop every live grok child so nothing keeps running."""
+        """Hermes calls this on interrupt. Stop every live grok child so nothing keeps running.
+
+        A child still inside ``Popen`` is not registered yet; ``_spawn`` checks the stamp.
+        """
         with self._active_process_lock:
+            self._cancelled_at = time.monotonic()
             procs = tuple(self._active_processes)
         for proc in procs:
             self._terminate_process(proc)
@@ -725,10 +745,13 @@ class GrokACPClient(CopilotACPClient):
             self._run_prompt(prompt_text, timeout_seconds=_effective_timeout(timeout), model=requested)
         except (RuntimeError, TimeoutError, OSError) as exc:
             if turn.blocked_tool:
-                raise RuntimeError(
+                blocked = RuntimeError(
                     f"Grok ACP stopped Grok's own tool '{turn.blocked_tool}' because this request allows no tools."
                     + _changes_note(turn)
-                ) from exc
+                )
+                blocked.grok_blocked_tool = True  # type: ignore[attr-defined]
+                blocked.grok_changed_state = bool(turn.changes())  # type: ignore[attr-defined]
+                raise blocked from exc
             note = _changes_note(turn)
             if not note:
                 raise
@@ -742,6 +765,8 @@ class GrokACPClient(CopilotACPClient):
         result = turn.result or {}
         meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
         texts = turn.texts()
+        if turn.actions and not "".join(turn.segments[-1]).strip():
+            texts.append("[Grok ran its tools but did not write a final answer.]")
         tool_calls, _ = extract_tool_calls_from_text("\n\n".join(texts))
         _, content = extract_tool_calls_from_text(texts[-1] if texts else "")
         progress = [extract_tool_calls_from_text(text)[1] for text in texts[:-1]]
