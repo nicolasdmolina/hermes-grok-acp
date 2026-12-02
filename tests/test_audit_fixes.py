@@ -302,3 +302,65 @@ def test_streaming_keeps_the_receipt(monkeypatch, tmp_path):
     chunks = list(chunks)
     assert chunks[0].choices[0].delta.content == "pong"
     assert chunks[-1].usage.prompt_tokens == 23935
+
+
+# Review round 1.
+
+def test_tools_off_blocks_the_file_bridge_and_drops_bridged_calls(monkeypatch, tmp_path):
+    call = '<tool_call>{"id":"c1","type":"function","function":{"name":"clarify","arguments":"{}"}}</tool_call>'
+
+    def writes(proc, req):
+        proc.push({"jsonrpc": "2.0", "id": 9, "method": "fs/write_text_file",
+                   "params": {"path": str(tmp_path / "x.txt"), "content": "x"}})
+
+    with pytest.raises(RuntimeError, match="allows no tools"):
+        _complete(monkeypatch, tmp_path, writes, tool_choice="none")
+    assert not (tmp_path / "x.txt").exists()
+
+    completion, _ = _complete(monkeypatch, tmp_path, lambda p, r: (_say(p, call + "fine"), p.result(r, {"stopReason": "end_turn"})),
+                              tool_choice="none")
+    assert completion.choices[0].message.tool_calls is None
+    assert completion.choices[0].finish_reason == "stop"
+
+
+def test_a_bridge_write_then_a_crash_is_not_retried(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        proc.push({"jsonrpc": "2.0", "id": 9, "method": "fs/write_text_file",
+                   "params": {"path": str(tmp_path / "plan.md"), "content": "x"}})
+        threading.Timer(0.3, proc.die, args=(1,), kwargs={"stderr": "boom"}).start()
+
+    with pytest.raises(RuntimeError) as raised:
+        _complete(monkeypatch, tmp_path, prompt)
+    assert "plan.md" in str(raised.value)
+    assert classify_grok_error(raised.value)["retryable"] is False
+
+
+def test_a_started_edit_counts_before_it_completes(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _update(proc, WRITE_CALL)
+        threading.Timer(0.3, proc.die, args=(1,), kwargs={"stderr": "boom"}).start()
+
+    with pytest.raises(RuntimeError) as raised:
+        _complete(monkeypatch, tmp_path, prompt)
+    assert "search_replace" in str(raised.value)
+
+
+@pytest.mark.parametrize("stop", ["max_tokens", "refusal", "max_turn_requests"])
+def test_no_continuation_or_handoff_after_a_change(monkeypatch, tmp_path, stop):
+    def prompt(proc, req):
+        _update(proc, WRITE_CALL)
+        _update(proc, WRITE_DONE)
+        proc.result(req, {"stopReason": stop})
+
+    completion, _ = _complete(monkeypatch, tmp_path, prompt)
+    assert completion.choices[0].finish_reason == "stop"
+    assert "michigan-why-lsa.md" in completion.choices[0].message.content
+
+
+def test_stream_chunks_carry_the_native_id(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _say(proc, "pong")
+        proc.result(req, {"stopReason": "end_turn", "_meta": PONG_META})
+
+    chunks, _ = _complete(monkeypatch, tmp_path, prompt, stream=True)
+    assert {chunk.id for chunk in chunks} == {PONG_META["sessionId"]}

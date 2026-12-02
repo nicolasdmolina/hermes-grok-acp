@@ -88,7 +88,6 @@ _QUOTA_EXHAUSTED = re.compile(
 _FINISH_REASONS = {
     "end_turn": "stop",
     "max_tokens": "length",
-    "max_turn_requests": "length",
     "refusal": "content_filter",
 }
 _READ_ONLY_KINDS = frozenset({"read", "search", "think", "fetch"})
@@ -147,8 +146,9 @@ class _Turn:
             action.status = str(update["status"])
         return action
 
-    def completed_changes(self) -> list[str]:
-        return [a.title for a in self.actions.values() if a.status == "completed" and not a.read_only]
+    def changes(self) -> list[str]:
+        """Actions that may have changed something: not read-only and not reported as failed."""
+        return [a.title for a in self.actions.values() if a.status != "failed" and not a.read_only]
 
     def texts(self) -> list[str]:
         return ["".join(parts) for parts in self.segments if "".join(parts).strip()]
@@ -158,11 +158,11 @@ _TURN: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("grok_acp_t
 
 
 def _changes_note(turn: _Turn) -> str:
-    changes = turn.completed_changes()
+    changes = turn.changes()
     if not changes:
         return ""
     listed = "; ".join(changes[:8]) + (f"; and {len(changes) - 8} more" if len(changes) > 8 else "")
-    return f" Grok had already completed these actions, so check them before resending: {listed}."
+    return f" Grok had already started or completed these actions, so check them before resending: {listed}."
 
 
 def _split_images(messages: list[Any]) -> tuple[list[Any], list[dict]]:
@@ -678,6 +678,15 @@ class GrokACPClient(CopilotACPClient):
             return True
         if isinstance(method, str) and method != "session/update" and "id" not in msg:
             return True
+        if turn is not None and method in ("fs/read_text_file", "fs/write_text_file"):
+            path = str((msg.get("params") or {}).get("path") or "")
+            if not turn.tools_allowed:
+                turn.blocked_tool = turn.blocked_tool or method
+                self._terminate_process(process)
+                return True
+            if method == "fs/write_text_file":
+                turn.actions[f"fs-write-{len(turn.actions)}"] = _NativeAction(
+                    title=f"Write `{path}`", kind="edit", read_only=False)
         if method == "_x.ai/ask_user_question" and process.stdin is not None:
             process.stdin.write(json.dumps(
                 {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32601, "message": _ASK_USER_REPLY}}
@@ -737,12 +746,16 @@ class GrokACPClient(CopilotACPClient):
         _, content = extract_tool_calls_from_text(texts[-1] if texts else "")
         progress = [extract_tool_calls_from_text(text)[1] for text in texts[:-1]]
         reasoning = "\n\n".join(part for part in ["".join(turn.reasoning), *progress] if part.strip())
+        if not turn.tools_allowed:
+            tool_calls = None
         stop_reason = str(result.get("stopReason") or "")
         finish_reason = _FINISH_REASONS.get(stop_reason)
-        if finish_reason is None:
+        if finish_reason is None or (finish_reason != "stop" and turn.changes()):
+            # Hermes continues a "length" stop and hands a "content_filter" stop to another
+            # provider. Either would repeat changes Grok already made, so report and stop.
             finish_reason = "stop"
-            actions = turn.completed_changes()
-            done = f" It had already completed: {'; '.join(actions)}." if actions else ""
+            actions = turn.changes()
+            done = f" It had already started or completed: {'; '.join(actions)}." if actions else ""
             content = (
                 f"{content}\n\n[Grok stopped before finishing (stop reason: {stop_reason or 'none'}). "
                 f"This reply is incomplete.{done}]"
@@ -769,7 +782,12 @@ class GrokACPClient(CopilotACPClient):
             native_session_id=native_session or None,
             native_stop_reason=stop_reason or None,
         )
-        return completion_to_stream_chunks(completion) if stream else completion
+        if not stream:
+            return completion
+        chunks = completion_to_stream_chunks(completion)
+        for chunk in chunks:
+            chunk.id = completion.id
+        return chunks
 
     def list_models(self, *, timeout_seconds: float = 15.0) -> list[str]:
         try:
