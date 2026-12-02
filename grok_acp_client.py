@@ -47,7 +47,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -122,6 +121,7 @@ class _Turn:
     reasoning: list[str] = field(default_factory=list)
     actions: dict[str, _NativeAction] = field(default_factory=dict)
     blocked_tool: str = ""
+    dispatched: bool = False
     session_id: str = ""
     result: dict | None = None
 
@@ -470,7 +470,7 @@ def _normalize_model(model: str | None) -> str | None:
 class GrokACPClient(CopilotACPClient):
     """OpenAI-client-compatible facade driving ``grok agent --no-leader stdio``."""
 
-    _cancelled_at = float("-inf")
+    _cancelled = False
 
     def __init__(
         self,
@@ -572,7 +572,8 @@ class GrokACPClient(CopilotACPClient):
         import agent.copilot_acp_client as copilot_mod
         from agent.copilot_acp_client import _acp_supported, _build_subprocess_env
 
-        spawn_started = time.monotonic()
+        if self._cancelled:
+            self._reraise(RuntimeError("Grok ACP request was cancelled before grok started."))
 
         if _acp_supported(self._acp_command, self._acp_args) is False:
             preview = " ".join(self._acp_args[:3]) if self._acp_args else "(none)"
@@ -607,7 +608,7 @@ class GrokACPClient(CopilotACPClient):
         with self._active_process_lock:
             self._active_processes.add(proc)
             self.is_closed = False
-            cancelled = self._cancelled_at > spawn_started
+            cancelled = self._cancelled
         if cancelled:
             self._release_process(proc)
             self._reraise(RuntimeError("Grok ACP request was cancelled while grok was starting."))
@@ -654,6 +655,7 @@ class GrokACPClient(CopilotACPClient):
                 turn.session_id = session_id
                 text_parts: list[str] = []
                 reasoning_parts: list[str] = []
+                turn.dispatched = True
                 turn.result = request(
                     "session/prompt",
                     {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}, *turn.images]},
@@ -699,6 +701,8 @@ class GrokACPClient(CopilotACPClient):
                 self._terminate_process(process)
                 return True
             if method == "fs/write_text_file":
+                if any(turn.segments[-1]):
+                    turn.segments.append([])
                 turn.actions[f"fs-write-{len(turn.actions)}"] = _NativeAction(
                     title=f"Write `{path}`", kind="edit", read_only=False)
         if method == "_x.ai/ask_user_question" and process.stdin is not None:
@@ -717,10 +721,11 @@ class GrokACPClient(CopilotACPClient):
     def cancel(self) -> None:
         """Hermes calls this on interrupt. Stop every live grok child so nothing keeps running.
 
-        A child still inside ``Popen`` is not registered yet; ``_spawn`` checks the stamp.
+        Hermes discards a client after interrupting it, so the latch is permanent: a request
+        still formatting its prompt, or a child still inside ``Popen``, never reaches grok.
         """
         with self._active_process_lock:
-            self._cancelled_at = time.monotonic()
+            self._cancelled = True
             procs = tuple(self._active_processes)
         for proc in procs:
             self._terminate_process(proc)
@@ -753,6 +758,9 @@ class GrokACPClient(CopilotACPClient):
                 blocked.grok_changed_state = bool(turn.changes())  # type: ignore[attr-defined]
                 raise blocked from exc
             note = _changes_note(turn)
+            died = isinstance(exc, TimeoutError) or "exited early" in str(exc)
+            if not note and turn.dispatched and turn.tools_allowed and died:
+                note = " Grok stopped mid-run, so it may already have changed files. Check before resending."
             if not note:
                 raise
             failure = type(exc)(f"{exc}{note}")

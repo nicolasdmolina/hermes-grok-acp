@@ -114,9 +114,14 @@ def test_failure_after_a_change_names_it_and_is_not_retried(monkeypatch, tmp_pat
         "reason": "server_error", "retryable": False, "should_fallback": False}
 
 
-def test_failure_before_any_change_keeps_normal_retries(monkeypatch, tmp_path):
+def test_failure_before_the_prompt_keeps_normal_retries(monkeypatch, tmp_path):
+    handlers = _handlers(lambda p, r: None)
+    handlers["session/new"] = lambda proc, req: proc.die(1, stderr="boom")
+    install_scripted_grok(monkeypatch, handlers)
     with pytest.raises(RuntimeError) as raised:
-        _complete(monkeypatch, tmp_path, lambda proc, req: proc.die(1, stderr="boom"))
+        GrokACPClient(acp_cwd=str(tmp_path)).chat.completions.create(
+            model="grok-4.7", messages=[{"role": "user", "content": "hi"}], timeout=5,
+            tools=[{"type": "function", "function": {"name": "clarify", "parameters": {}}}])
     assert classify_grok_error(raised.value) is None
 
 
@@ -417,3 +422,37 @@ def test_blocked_tool_is_not_retried(monkeypatch, tmp_path):
         _complete(monkeypatch, tmp_path, lambda p, r: (_update(p, READ_CALL), time.sleep(0.5)), tools=None)
     assert classify_grok_error(raised.value) == {
         "reason": "server_error", "retryable": False, "should_fallback": True}
+
+
+# Review round 3.
+
+def test_cancel_before_spawn_never_starts_grok(monkeypatch, tmp_path):
+    state = install_scripted_grok(monkeypatch, _handlers(lambda p, r: p.result(r, {"stopReason": "end_turn"})))
+    client = GrokACPClient(acp_cwd=str(tmp_path))
+    client.cancel()
+    with pytest.raises(RuntimeError, match="cancelled before grok started"):
+        client.chat.completions.create(model="grok-4.7", messages=[{"role": "user", "content": "hi"}], timeout=5)
+    assert state["procs"] == []
+
+
+def test_a_crash_after_dispatch_is_not_replayed(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _update(proc, WRITE_CALL)
+        proc.die(1, stderr="boom")
+
+    with pytest.raises(RuntimeError) as raised:
+        _complete(monkeypatch, tmp_path, prompt)
+    assert "may already have changed files" in str(raised.value)
+    assert classify_grok_error(raised.value)["retryable"] is False
+
+
+def test_a_bridge_write_ends_the_progress_segment(monkeypatch, tmp_path):
+    def prompt(proc, req):
+        _say(proc, "I will write the file.")
+        proc.push({"jsonrpc": "2.0", "id": 9, "method": "fs/write_text_file",
+                   "params": {"path": str(tmp_path / "a.md"), "content": "x"}})
+        time.sleep(0.3)
+        proc.result(req, {"stopReason": "end_turn"})
+
+    completion, _ = _complete(monkeypatch, tmp_path, prompt)
+    assert completion.choices[0].message.content == "[Grok ran its tools but did not write a final answer.]"
