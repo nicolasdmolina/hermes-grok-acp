@@ -25,6 +25,13 @@ def resolve_grok_args() -> list[str]:
     return _impl()
 
 
+def _classify_api_error(error: BaseException, **kwargs: Any) -> dict | None:
+    """Exhausted quota is billing; a failure after Grok changed files is not retried."""
+    from .grok_acp_client import classify_grok_error
+
+    return classify_grok_error(error, **kwargs)
+
+
 class GrokACPProfile(ProviderProfile):
     """xAI Grok subscription via the logged-in ``grok`` CLI. No REST models endpoint."""
 
@@ -135,6 +142,8 @@ grok_acp = GrokACPProfile(
     process_command_env_vars=("HERMES_GROK_ACP_COMMAND", "GROK_CLI_PATH"),
     process_args_env_var="HERMES_GROK_ACP_ARGS",
     fallback_models=("grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"),
+    classify_api_error=_classify_api_error,
+    supports_vision=True,
 )
 
 register_provider(grok_acp)
