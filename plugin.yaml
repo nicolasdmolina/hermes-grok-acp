@@ -1,6 +1,6 @@
 name: grok-acp
 kind: model-provider
-version: 0.1.2
+version: 0.2.0
 description: xAI Grok via ACP subprocess (subscription login, not an API key)
 author: Nicky Molina
 license: MIT

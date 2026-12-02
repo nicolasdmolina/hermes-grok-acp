@@ -11,7 +11,7 @@ The original build spec is preserved in [docs/original-spec.md](docs/original-sp
 - Hermes Agent with the external-process provider seam (`CopilotACPClient`)
 - `grok` on `PATH`, logged in (`grok models` says `You are logged in`)
 
-Verified against grok 1.0.41 (`grok agent --no-leader stdio`, ACP protocol version 1).
+First verified against grok 1.0.41 (`grok agent --no-leader stdio`, ACP protocol version 1).
 
 ## Install
 
@@ -77,6 +77,19 @@ Grok has no `none` level. An explicit disable leaves the session default alone. 
 Hermes tools are sent in the prompt as OpenAI function schemas. The model emits `<tool_call>{...}</tool_call>` text, and the inherited bridge turns those blocks back into OpenAI tool calls. Hermes then runs the tools.
 
 Grok also has its own tools. File reads and writes that arrive as `fs/read_text_file` / `fs/write_text_file` go through Hermes' file-safety gates (cwd jail, credential reads, write denylist, approval-gated paths fail closed). Grok's shell tool runs inside the `grok` process. On 1.0.41 it did not emit `session/request_permission`, and `--deny` / `--disallowed-tools` on `grok agent stdio` did not stop it. Those commands are Grok's own, under the account that owns the CLI, not a Hermes terminal approval. The child environment has Hermes provider credentials removed before spawn, so that shell cannot read `OPENAI_API_KEY`, `XAI_API_KEY`, and the other names Hermes already treats as provider secrets. Grok's own login file is unchanged.
+
+## What Hermes gets back
+
+Verified against grok 1.0.98 (MacBook) and the same ACP shape on 1.0.77 (Mini).
+
+- **Interrupts stop Grok.** Hermes calls `cancel()` when you stop a turn. The plugin ends every live `grok` child, so Grok does not keep editing files after Hermes says the turn stopped.
+- **Unfinished runs say so.** `end_turn` maps to `stop`, `max_tokens` to `length`, `refusal` to `content_filter`. Any other stop reason (such as `cancelled` or `max_turn_requests`), and any `length` or `refusal` stop after Grok changed something, keeps the partial reply and appends a note listing the changes Grok had started or made. Hermes does not continue such a run or hand it to another provider. If Grok ran tools but wrote no final answer, the reply says so. If the run fails after Grok changed something, the error names those changes and Hermes does not retry it or hand it to another provider.
+- **Grok's question dialog.** Grok's `ask_user_question` is answered with an error telling Grok to ask in its reply or call Hermes' clarify tool.
+- **Images.** Inline `data:` images become ACP image blocks next to the prompt, with `[Image N attached]` where each one sat. The profile sets `supports_vision`.
+- **Exhausted quota.** The JSON-RPC `data` field is kept, so the error carries the real reason. `free-usage-exhausted`, `usage balance exhausted` and `402 Payment Required` classify as `billing`: no retries, straight to your configured fallback. A plain rate limit stays a retryable `rate_limit`.
+- **No-tool requests.** When Hermes sends no tools (or `tool_choice: none`), the prompt drops the tool catalog and says tools are off. If Grok starts one of its own tools anyway, or asks Hermes to read or write a file, the plugin stops the run, reports which tool it was, and Hermes goes to the fallback instead of retrying. Grok offers no ACP setting that turns its tools off before they start.
+- **Clean answers.** Text Grok writes between its own tool calls goes to reasoning. The message content is the text after the last tool call.
+- **Usage and model.** Token counts come from Grok's prompt receipt (input including cached, cached, cache writes, output, reasoning). With no receipt, `usage` is `None`, not zero. `model` is the model Grok reports doing the work (`grok-4.7-build`, for example). The completion also carries `native_session_id` (the folder name under `~/.grok/sessions`) and `native_stop_reason`.
 
 ## Development
 
